@@ -332,6 +332,7 @@ func (c *Client) handleInstagramCAAWebLoginResponse(ctx context.Context, body []
 	}
 	// INLINE is the frontend's recoverable input-error style, not a server failure.
 	if data.Get("error_style").String() == "INLINE" && data.Get("error_message.text").String() != "" {
+		c.log.Debug().Str("response_branch", "credentials_inline").Msg("Classified Instagram web login rejection")
 		return nil, ErrInstagramWebCredentialsRejected
 	}
 	style, message, code := data.Get("error_style"), data.Get("error_message"), data.Get("error_code")
@@ -340,6 +341,7 @@ func (c *Client) handleInstagramCAAWebLoginResponse(ctx context.Context, body []
 		(message.Type == gjson.Null || message.IsObject()) && (text.Type == gjson.Null || text.Type == gjson.String) &&
 		((style.String() == "GENERIC_BANNER" && text.String() != "") || code.Type == gjson.Null || (code.Type == gjson.Number && code.Float() == 0)) &&
 		!data.Get("should_show_google_oauth_after_failure").Bool() && data.Get("google_oauth_uri").String() == "" {
+		c.log.Debug().Str("response_branch", "login_rejected_generic").Msg("Classified Instagram web login rejection")
 		return nil, ErrInstagramWebLoginRejected
 	}
 	return nil, ErrInstagramWebCheckpointUnsupported
