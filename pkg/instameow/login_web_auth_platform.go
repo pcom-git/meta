@@ -66,6 +66,9 @@ type instagramAuthPlatformState struct {
 	approvalCode             string
 	approvalDevice           string
 	approvalInterval         time.Duration
+	approvalURL              *url.URL
+	pendingRedirect          string
+	nextApprovalCheck        time.Time
 }
 
 type instagramAuthPlatformWebviewHandoff struct {
@@ -244,7 +247,9 @@ func (c *Client) advanceInstagramAuthPlatform(ctx context.Context, rawURL string
 	}
 	s := c.webAuthPlatform
 	// Redirects keep the initiating document's referrer until a new page loads.
-	s.referrer = s.url.String()
+	if s.pendingRedirect == "" {
+		s.referrer = s.url.String()
+	}
 	triedPasskey := false
 	for range 5 {
 		target, ok := resolveInstagramAuthPlatformURL(s.url.String(), rawURL)
@@ -256,6 +261,11 @@ func (c *Client) advanceInstagramAuthPlatform(ctx context.Context, rawURL string
 			return err
 		}
 		s.url = target
+		if s.pendingRedirect != "" {
+			s.pendingRedirect = target.String()
+		}
+		c.log.Debug().Fields(instagramAuthPlatformURLDiagnostics(target.String(), target.String())).
+			Bool("resuming_approval", s.pendingRedirect != "").Msg("Fetching Instagram verification continuation")
 		response, body, err := c.instagramWebCheckpointRequest(ctx, target.String(), http.MethodGet, nil, true, "auth_platform_render")
 		if err != nil {
 			return err
@@ -368,6 +378,7 @@ func (c *Client) advanceInstagramAuthPlatform(ctx context.Context, rawURL string
 				return ErrInstagramWebCheckpointUnsupported
 			}
 			s.approving = true
+			s.approvalURL = target
 			s.tryAnotherWay = data.Get("should_show_try_another_way").Bool()
 			s.approvalCode = data.Get("verification_code").String()
 			s.approvalDevice = instagramAuthPlatformApprovalDevice(data.Get("screen_content_body").String())
@@ -512,6 +523,9 @@ func (c *Client) DoInstagramWebAuthPlatformSteps(ctx context.Context, input map[
 	if s == nil {
 		return nil, ErrInstagramWebCheckpointUnsupported
 	}
+	if s.pendingRedirect != "" {
+		return c.followInstagramAuthPlatformRedirect(ctx, s.pendingRedirect)
+	}
 	if s.captcha != nil {
 		return c.instagramAuthPlatformCaptchaStep(msgStepWebCaptchaInstructions)
 	}
@@ -579,17 +593,104 @@ func (c *Client) DoInstagramWebAuthPlatformSteps(ctx context.Context, input map[
 }
 
 func (c *Client) followInstagramAuthPlatformRedirect(ctx context.Context, redirect string) (*bridgev2.LoginStep, error) {
-	if err := c.advanceInstagramAuthPlatform(ctx, redirect); err != nil {
+	s := c.webAuthPlatform
+	if s == nil {
+		return nil, ErrInstagramWebCheckpointUnsupported
+	}
+	target, ok := resolveInstagramAuthPlatformURL(s.url.String(), redirect)
+	if !ok {
+		return nil, c.instagramAuthPlatformUnsupportedRoute(s.url.String(), redirect)
+	}
+	if err := instagramAuthPlatformAccountError(target); err != nil {
+		return nil, err
+	}
+	if s.pendingRedirect == "" {
+		s.referrer = s.url.String()
+	}
+	s.pendingRedirect = target.String()
+	if err := c.advanceInstagramAuthPlatform(ctx, s.pendingRedirect); err != nil {
 		return nil, err
 	} else if c.webAuthPlatform == nil {
 		return nil, nil
-	} else if c.webAuthPlatform.captcha != nil {
+	}
+	c.webAuthPlatform.pendingRedirect = ""
+	if c.webAuthPlatform.captcha != nil {
 		return c.instagramAuthPlatformCaptchaStep(msgStepWebCaptchaInstructions)
 	}
 	return c.webAuthPlatform.step(), nil
 }
 
+// CheckInstagramWebAuthPlatformApproval performs one approval check. The short
+// deadline applies only to polling; a known approved redirect uses the caller's
+// full context and remains resumable if its page request is interrupted.
+func (c *Client) CheckInstagramWebAuthPlatformApproval(ctx context.Context) (step *bridgev2.LoginStep, err error) {
+	defer func() {
+		if errors.Is(context.Cause(ctx), bridgev2.ErrLoginStepCancelled) {
+			step, err = nil, bridgev2.ErrLoginStepCancelled
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s := c.webAuthPlatform
+	if s == nil {
+		return nil, ErrInstagramWebCheckpointUnsupported
+	}
+	if s.pendingRedirect != "" {
+		return c.followInstagramAuthPlatformRedirect(ctx, s.pendingRedirect)
+	}
+	if !s.approving {
+		return c.DoInstagramWebAuthPlatformSteps(ctx, nil)
+	}
+	if time.Now().Before(s.nextApprovalCheck) {
+		return s.step(), nil
+	}
+	if s.approvalInterval <= 0 || s.approvalInterval > time.Minute {
+		return nil, ErrInstagramWebCheckpointUnsupported
+	}
+	if s.approvalURL == nil {
+		s.approvalURL = s.url
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	started := time.Now()
+	s.nextApprovalCheck = started.Add(s.approvalInterval)
+	data, err := c.instagramAuthPlatformRequest(pollCtx, instagramAPApprovalState, nil, nil)
+	if next := started.Add(s.approvalInterval); next.After(s.nextApprovalCheck) {
+		s.nextApprovalCheck = next
+	}
+	checkTimedOut := errors.Is(pollCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	cancel()
+	if checkTimedOut && err != nil {
+		c.log.Debug().Bool("poll_timeout", true).Msg("Instagram device approval check not completed")
+		return s.step(), nil
+	} else if err != nil {
+		return nil, err
+	}
+	switch data.Get("state").String() {
+	case "ALLOWED":
+		redirect := strings.TrimSpace(data.Get("redirect_uri").String())
+		if redirect == "" || redirect == "allowed" {
+			redirect = "/"
+		}
+		return c.followInstagramAuthPlatformRedirect(ctx, redirect)
+	case "DENIED":
+		if redirect := strings.TrimSpace(data.Get("redirect_uri").String()); redirect != "" {
+			return c.followInstagramAuthPlatformRedirect(ctx, redirect)
+		}
+		return nil, ErrInstagramWebLoginRejected
+	case "EXPIRED":
+		return nil, ErrInstagramAuthPlatformApprovalExpired
+	case "PENDING":
+		return s.step(), nil
+	default:
+		return nil, ErrInstagramWebCheckpointUnsupported
+	}
+}
+
 func (c *Client) waitForInstagramAuthPlatformApproval(ctx context.Context) (*bridgev2.LoginStep, error) {
+	if c.webAuthPlatform.approvalURL == nil {
+		c.webAuthPlatform.approvalURL = c.webAuthPlatform.url
+	}
 	for {
 		data, err := c.instagramAuthPlatformRequest(ctx, instagramAPApprovalState, nil, nil)
 		if errors.Is(context.Cause(ctx), bridgev2.ErrLoginStepCancelled) {
@@ -655,7 +756,11 @@ func (c *Client) resendInstagramAuthPlatformCode(ctx context.Context) (*bridgev2
 
 func (c *Client) instagramAuthPlatformRequest(ctx context.Context, op instagramAuthPlatformOperation, input map[string]any, browser http.Header) (gjson.Result, error) {
 	s := c.webAuthPlatform
-	params := s.url.Query()
+	requestURL := s.url
+	if op == instagramAPApprovalState && s.approvalURL != nil {
+		requestURL = s.approvalURL
+	}
+	params := requestURL.Query()
 	rq := c.http.NewHTTPQuery()
 	variables := map[string]any{"apc": params.Get("apc")}
 	if input != nil {
@@ -705,7 +810,7 @@ func (c *Client) instagramAuthPlatformRequest(ctx context.Context, op instagramA
 		return gjson.Result{}, ErrInstagramWebCheckpointRequestFailed
 	}
 	c.log.Debug().Str("auth_platform_operation", op.name).Msg("Submitting Instagram verification request")
-	body, err := c.instagramWebGraphQLRequest(ctx, rq, s.url.String(), csrfToken, browser)
+	body, err := c.instagramWebGraphQLRequest(ctx, rq, requestURL.String(), csrfToken, browser)
 	if err != nil {
 		return gjson.Result{}, err
 	}
@@ -715,6 +820,9 @@ func (c *Client) instagramAuthPlatformRequest(ctx context.Context, op instagramA
 	}
 	root := gjson.ParseBytes(body)
 	data := root.Get("data." + op.field)
+	c.log.Debug().Str("auth_platform_operation", op.name).Bool("data_object", data.IsObject()).
+		Int("graphql_error_count", len(root.Get("errors").Array())).Bool("root_error_present", root.Get("error").Exists()).
+		Msg("Instagram verification response structure")
 	if (!data.IsObject() && !(op == instagramAPCaptchaRender && data.Type == gjson.True)) || len(root.Get("errors").Array()) != 0 || root.Get("error").Exists() {
 		return gjson.Result{}, ErrInstagramWebCheckpointUnsupported
 	} else if data.Get("error_style").String() == "RATE_LIMIT_BANNER" {
@@ -726,6 +834,16 @@ func (c *Client) instagramAuthPlatformRequest(ctx context.Context, op instagramA
 		if approval.Get("is_eligible").Type == gjson.True && interval.Type == gjson.Number && interval.Int() > 0 && interval.Int() <= 60 && interval.Float() == float64(interval.Int()) {
 			s.approvalInterval = time.Duration(interval.Int()) * time.Second
 		}
+	}
+	if op == instagramAPApprovalState {
+		state := data.Get("state").String()
+		switch state {
+		case "ALLOWED", "DENIED", "EXPIRED", "PENDING":
+		default:
+			state = "UNKNOWN"
+		}
+		c.log.Debug().Str("approval_state", state).Bool("apc_present", params.Get("apc") != "").
+			Bool("has_redirect", data.Get("redirect_uri").String() != "").Msg("Instagram device approval polling result")
 	}
 	return data, nil
 }
