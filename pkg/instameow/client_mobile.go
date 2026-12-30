@@ -35,6 +35,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
 	"go.mau.fi/mautrix-meta/pkg/instameow/weburl"
 	"go.mau.fi/mautrix-meta/pkg/messagix/graphql"
+	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/mautrix-meta/pkg/messagix/useragent"
@@ -65,6 +66,18 @@ func (c *Client) makeNativeRequest(
 }
 
 func (c *Client) fetchInbox(ctx context.Context, folder, fetchReason string) (*directtypes.InboxResponse, error) {
+	body, err := c.fetchInboxBody(ctx, folder, fetchReason)
+	if err != nil {
+		return nil, err
+	}
+	var inbox directtypes.InboxResponse
+	if err = json.Unmarshal(body, &inbox); err != nil {
+		return nil, fmt.Errorf("failed to parse inbox response: %w", err)
+	}
+	return &inbox, nil
+}
+
+func (c *Client) fetchInboxBody(ctx context.Context, folder, fetchReason string) ([]byte, error) {
 	_, body, err := c.makeNativeRequest(ctx, http.MethodGet, "direct_v2/"+folder+"/", orderedQuery(
 		"include_old_mrs", "false",
 		"igd_request_log_tracking_id", uuid.NewString(),
@@ -75,29 +88,30 @@ func (c *Client) fetchInbox(ctx context.Context, folder, fetchReason string) (*d
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch inbox: %w", err)
 	}
-	var inbox directtypes.InboxResponse
-	if err = json.Unmarshal(body, &inbox); err != nil {
-		return nil, fmt.Errorf("failed to parse inbox response: %w", err)
-	}
-	return &inbox, nil
+	return body, nil
 }
 
 func (c *Client) FetchNativeThread(ctx context.Context, threadID string) (*directtypes.Thread, error) {
-	_, body, err := c.makeNativeRequest(ctx, http.MethodGet, "direct_v2/threads/"+threadID+"/", orderedQuery(
+	if !c.HasNativeSession() {
+		return nil, ErrNativeSessionMissing
+	}
+	resp, body, err := c.makeNativeRequest(ctx, http.MethodGet, "direct_v2/threads/"+threadID+"/", orderedQuery(
 		"limit", "20",
 		"visual_message_return_type", "unseen",
 		"igd_request_log_tracking_id", uuid.NewString(),
 	), nil, types.NONE)
-	if err != nil {
+	if resp != nil && resp.StatusCode == http.StatusNotFound {
+		return nil, ErrThreadNotFound
+	} else if err != nil {
 		return nil, fmt.Errorf("failed to fetch thread: %w", err)
 	}
-	var thread directtypes.ThreadResponse
+	var thread struct {
+		Thread json.RawMessage `json:"thread"`
+	}
 	if err = json.Unmarshal(body, &thread); err != nil {
 		return nil, fmt.Errorf("failed to parse thread response: %w", err)
-	} else if thread.Thread == nil {
-		return nil, errors.New("thread missing from response")
 	}
-	return thread.Thread, nil
+	return parseDirectoryThread(thread.Thread)
 }
 
 func (c *Client) FetchNativeItem(ctx context.Context, threadID, messageID string, ts time.Time) (*directtypes.Item, error) {
@@ -118,6 +132,15 @@ func (c *Client) FetchNativeMailbox(ctx context.Context) (*slidetypes.Mailbox, t
 	return mailbox, snapshotAt, err
 }
 
+// NativeViewerMismatchError is terminal for this candidate. Retrying an
+// identity mismatch as a temporary network failure is never safe.
+type NativeViewerMismatchError struct{}
+
+func (NativeViewerMismatchError) Error() string {
+	return "native inbox viewer differs from the saved session"
+}
+func (NativeViewerMismatchError) InstagramNativeViewerMismatch() {}
+
 func (c *Client) fetchNativeMailbox(ctx context.Context) (*slidetypes.Mailbox, time.Time, error) {
 	inbox, err := c.fetchInbox(ctx, "inbox", "initial_snapshot")
 	if err != nil {
@@ -125,9 +148,9 @@ func (c *Client) fetchNativeMailbox(ctx context.Context) (*slidetypes.Mailbox, t
 	} else if inbox.Viewer == nil || inbox.Viewer.InteropMessagingUserFBID == 0 {
 		return nil, time.Time{}, ErrInboxMissingViewer
 	} else if session := c.GetInstagramNativeSession(); session == nil || strconv.FormatInt(inbox.Viewer.PK, 10) != session.UserID {
-		return nil, time.Time{}, fmt.Errorf("native inbox viewer %d doesn't match the native session", inbox.Viewer.PK)
+		return nil, time.Time{}, NativeViewerMismatchError{}
 	} else if ownFBID := c.GetOwnFBID(); ownFBID != 0 && inbox.Viewer.InteropMessagingUserFBID != ownFBID {
-		return nil, time.Time{}, fmt.Errorf("native inbox viewer %d doesn't match the logged-in user %d", inbox.Viewer.InteropMessagingUserFBID, ownFBID)
+		return nil, time.Time{}, NativeViewerMismatchError{}
 	} else if inbox.SeqID == 0 {
 		return nil, time.Time{}, errors.New("native inbox has no seq ID")
 	}
@@ -222,20 +245,28 @@ func (c *Client) FetchNativeInboxPage(
 	if err != nil {
 		return list, fmt.Errorf("invalid native session user ID: %w", err)
 	}
+	threads, next, err := c.fetchNativeDirectoryContinuation(ctx, "INBOX", cursor)
+	if err != nil {
+		return list, err
+	}
+	return nativeThreadList(ctx, threads, &directtypes.User{PK: viewerPK, InteropMessagingUserFBID: viewerFBID}, next), nil
+}
+
+func (c *Client) fetchNativeDirectoryContinuation(ctx context.Context, folder, cursor string) ([]*directtypes.Thread, string, error) {
 	var parsed struct {
 		ThreadV2ID       json.Number `json:"cursor_thread_v2_id"`
 		TimestampSeconds int64       `json:"cursor_timestamp_seconds"`
 		RelevancyScore   int64       `json:"cursor_relevancy_score"`
 	}
-	if err = json.Unmarshal([]byte(strings.TrimPrefix(cursor, NativeCursorPrefix)), &parsed); err != nil {
-		return list, fmt.Errorf("failed to parse inbox cursor: %w", err)
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(cursor, NativeCursorPrefix)), &parsed); err != nil {
+		return nil, "", fmt.Errorf("failed to parse inbox cursor: %w", err)
 	} else if _, err = strconv.ParseUint(parsed.ThreadV2ID.String(), 10, 64); err != nil {
-		return list, fmt.Errorf("invalid thread ID in inbox cursor: %w", err)
+		return nil, "", fmt.Errorf("invalid thread ID in inbox cursor: %w", err)
 	} else if parsed.TimestampSeconds == 0 {
-		return list, errors.New("inbox cursor is missing the timestamp")
+		return nil, "", errors.New("inbox cursor is missing the timestamp")
 	}
 	body, err := c.makeIGraphQLRequest(ctx, "IGDirectGetInboxQuery", "ig_direct_get_inbox", &inboxPageVariables{
-		Folder: "INBOX",
+		Folder: folder,
 		ClientInputParams: inboxClientInputParams{
 			IGDRequestLogTrackingID:       uuid.NewString(),
 			ThreadMessageLimit:            5,
@@ -248,44 +279,38 @@ func (c *Client) FetchNativeInboxPage(
 		},
 	})
 	if err != nil {
-		return list, fmt.Errorf("failed to fetch inbox page: %w", err)
+		return nil, "", fmt.Errorf("failed to fetch inbox page: %w", err)
 	}
 	var resp graphql.Response[struct {
-		Inbox *directtypes.PandoInbox `json:"ig_direct_get_inbox"`
+		Inbox json.RawMessage `json:"ig_direct_get_inbox"`
 	}]
 	if err = json.Unmarshal(body, &resp); err != nil {
-		return list, fmt.Errorf("failed to parse inbox page: %w", err)
+		return nil, "", fmt.Errorf("failed to parse inbox page: %w", err)
+	} else if resp.IsRateLimited() {
+		return nil, "", httpclient.ErrRateLimited
 	} else if err = resp.AsError(); err != nil {
-		return list, fmt.Errorf("inbox page returned an error: %w", err)
-	} else if resp.Data.Inbox == nil {
-		return list, errors.New("inbox missing from response")
+		return nil, "", fmt.Errorf("inbox page returned an error: %w", err)
 	}
-	threads, olderCursor, err := resp.Data.Inbox.Parse()
-	if err != nil {
-		return list, err
-	}
-	return nativeThreadList(ctx, threads, &directtypes.User{PK: viewerPK, InteropMessagingUserFBID: viewerFBID}, olderCursor), nil
+	return parseDirectoryContinuation(resp.Data.Inbox)
 }
 
 func (c *Client) FetchNativeUser(ctx context.Context, igid string) (*directtypes.User, error) {
+	user, _, _, _, err := c.FetchNativeUserProfile(ctx, igid)
+	return user, err
+}
+
+// FetchNativeUserProfile keeps explicit false distinct from absent flags.
+func (c *Client) FetchNativeUserProfile(ctx context.Context, igid string) (*directtypes.User, *bool, *bool, *bool, error) {
 	if !c.HasNativeSession() {
-		return nil, ErrNativeSessionMissing
+		return nil, nil, nil, nil, ErrNativeSessionMissing
 	}
 	resp, body, err := c.makeNativeRequest(ctx, http.MethodGet, "users/"+igid+"/info/", "", nil, types.NONE)
 	if resp != nil && resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("%w: %s", ErrNativeUserNotFound, igid)
+		return nil, nil, nil, nil, fmt.Errorf("%w: %s", ErrNativeUserNotFound, igid)
 	} else if err != nil {
-		return nil, fmt.Errorf("failed to fetch user %s: %w", igid, err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to fetch user %s: %w", igid, err)
 	}
-	var user struct {
-		User *directtypes.User `json:"user"`
-	}
-	if err = json.Unmarshal(body, &user); err != nil {
-		return nil, fmt.Errorf("failed to parse user response: %w", err)
-	} else if user.User == nil {
-		return nil, errors.New("user missing from response")
-	}
-	return user.User, nil
+	return parseNativeProfile(body, igid)
 }
 
 func (c *Client) FetchNativeGroupPoll(ctx context.Context, pollID int64) (*directtypes.GroupPoll, error) {
@@ -422,20 +447,27 @@ func (c *Client) FetchThreadPage(ctx context.Context, igThreadID, beforeItemID s
 	}]
 	if err = json.Unmarshal(body, &resp); err != nil {
 		return nil, "", fmt.Errorf("failed to parse thread page: %w", err)
+	} else if resp.IsRateLimited() {
+		return nil, "", httpclient.ErrRateLimited
 	} else if err = resp.AsError(); err != nil {
 		return nil, "", fmt.Errorf("thread page returned an error: %w", err)
-	} else if resp.Data.Thread == nil || resp.Data.Thread.PaginatedMessageList == nil {
-		return nil, "", errors.New("message list missing from thread page")
+	} else if resp.Data.Thread == nil || resp.Data.Thread.PaginatedMessageList == nil ||
+		resp.Data.Thread.PaginatedMessageList.Edges == nil {
+		return nil, "", DirectoryPageError{}
 	}
-	items, olderCursor, err = resp.Data.Thread.PaginatedMessageList.Parse()
+	page := resp.Data.Thread.PaginatedMessageList
+	if page.PageInfo.HasPreviousPage && page.PageInfo.StartCursor == "" {
+		return nil, "", DirectoryPageError{}
+	}
+	items, olderCursor, err = page.Parse()
 	if err != nil {
 		return nil, "", err
 	}
 	items = slices.DeleteFunc(items, func(item *directtypes.Item) bool {
 		return item.ItemID == beforeItemID
 	})
-	if olderCursor == beforeItemID {
-		olderCursor = ""
+	if olderCursor != "" && olderCursor == beforeItemID {
+		return nil, "", DirectoryPageError{}
 	}
 	return items, olderCursor, nil
 }
@@ -488,6 +520,17 @@ func parseItemAck(body []byte, itemType string) (msg slidetypes.SentMessage, err
 }
 
 func (c *Client) SendNativeText(ctx context.Context, req *directtypes.SendTextRequest) (*slidetypes.SendTextResponse, error) {
+	// The link broadcast form has no fields for replies, mentions or commands.
+	plain := req.ReplyTo != nil || len(req.MentionedEntities)+len(req.MentionedUserIDs)+len(req.Commands) > 0
+	return c.sendNativeText(ctx, req, !plain && weburl.IsLinkText(req.Text))
+}
+
+// SendNativePlainText prevents URL detection from replacing a text broadcast.
+func (c *Client) SendNativePlainText(ctx context.Context, req *directtypes.SendTextRequest) (*slidetypes.SendTextResponse, error) {
+	return c.sendNativeText(ctx, req, false)
+}
+
+func (c *Client) sendNativeText(ctx context.Context, req *directtypes.SendTextRequest, link bool) (*slidetypes.SendTextResponse, error) {
 	session := c.GetInstagramNativeSession()
 	if session == nil {
 		return nil, ErrNativeSessionMissing
@@ -498,7 +541,7 @@ func (c *Client) SendNativeText(ctx context.Context, req *directtypes.SendTextRe
 	}
 	itemType := "text"
 	var form []string
-	if req.ReplyTo == nil && weburl.IsLinkText(req.Text) {
+	if link {
 		itemType = "link"
 		linksJSON, _ := json.Marshal(weburl.FindLinks(req.Text))
 		form = slices.Concat([]string{
@@ -644,6 +687,9 @@ func makeNativeGraphQLRequest[T any](ctx context.Context, c *Client, docName, ro
 	if err = json.Unmarshal(body, &wrappedResp); err != nil {
 		err = fmt.Errorf("failed to unmarshal %T: %w", resp, err)
 		return
+	}
+	if wrappedResp.IsRateLimited() {
+		return resp, httpclient.ErrRateLimited
 	}
 	return wrappedResp.Data, wrappedResp.AsError()
 }

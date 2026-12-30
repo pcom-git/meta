@@ -45,6 +45,7 @@ type HTTPClient struct {
 	proxyLock       sync.Mutex
 	GetNewProxy     func(ctx context.Context, reason string) (string, error)
 	instagramNative atomic.Bool
+	singleDispatch  atomic.Bool
 
 	LogRedactedLoginResponses bool
 	USDID                     string
@@ -84,6 +85,12 @@ func (c *HTTPClient) SetInstagramNativeMode(native bool) {
 	if c.instagramNative.Swap(native) != native {
 		c.SetConfig(c.HTTPSettings)
 	}
+}
+
+// SetSingleDispatch lets a caller that journals its own mutations control
+// retries. Other SDK consumers retain the default retry policy.
+func (c *HTTPClient) SetSingleDispatch(enabled bool) {
+	c.singleDispatch.Store(enabled)
 }
 
 func (c *HTTPClient) SetTransportOverride(transport http.RoundTripper) {
@@ -564,6 +571,9 @@ func (c *HTTPClient) makeRequest(
 	contentType types.ContentType,
 	logContext func(e *zerolog.Event) *zerolog.Event,
 ) (*http.Response, []byte, error) {
+	if c.singleDispatch.Load() {
+		return c.makeRequestOnce(ctx, getClient(), url, method, headers, payload, contentType)
+	}
 	var attempts int
 	var changedProxy bool
 	var rateLimitErr error
@@ -677,13 +687,13 @@ func (c *HTTPClient) makeRequestOnce(ctx context.Context, httpClient *http.Clien
 		if challengePath || checkpointPath {
 			err = errors.Unwrap(err)
 		}
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !c.singleDispatch.Load() {
 			c.UpdateProxy(ctx, fmt.Sprintf("http request error: %v", err.Error()))
 		}
 		return nil, nil, fmt.Errorf("%w: %w", ErrRequestFailed, err)
 	}
 	responseBody, readErr := io.ReadAll(response.Body)
-	if response.StatusCode == http.StatusTooManyRequests {
+	if response.StatusCode == http.StatusTooManyRequests || (c.singleDispatch.Load() && readErr == nil && instagramRateLimit(responseBody)) {
 		return response, responseBody, ErrRateLimited
 	} else if readErr != nil {
 		return response, nil, fmt.Errorf("%w: %w", ErrResponseReadFailed, readErr)
@@ -697,6 +707,22 @@ func (c *HTTPClient) makeRequestOnce(ctx context.Context, httpClient *http.Clien
 	}
 
 	return response, responseBody, nil
+}
+
+func instagramRateLimit(body []byte) bool {
+	if !bytes.Contains(body, []byte("rate_limit")) && !bytes.Contains(body, []byte("throttled")) {
+		return false
+	}
+	var result struct {
+		Status    string `json:"status"`
+		Message   string `json:"message"`
+		ErrorType string `json:"error_type"`
+	}
+	if json.Unmarshal(body, &result) != nil || result.Status != "fail" {
+		return false
+	}
+	return result.Message == "rate_limit_error" || result.Message == "rate_limited" ||
+		result.ErrorType == "rate_limit_error" || result.ErrorType == "throttled"
 }
 
 func (c *HTTPClient) fetchPageData(ctx context.Context, page string) ([]byte, error) {

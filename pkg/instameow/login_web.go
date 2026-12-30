@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +50,19 @@ const instagramWebTwoFactorSendCodeDocID = "27297512486584094"
 
 var ErrInstagramWebCredentialsRejected = errors.New("instagram web credentials were rejected")
 var ErrInstagramWebLoginRejected = errors.New("instagram web sign-in was rejected")
+
+// InstagramWebVersionError is emitted only while inspecting a recognized
+// Polaris login page, before any password submission or verification step.
+type InstagramWebVersionError struct{}
+
+func (InstagramWebVersionError) Error() string {
+	return "instagram web login page uses an unsupported password encryption version"
+}
+
+func (InstagramWebVersionError) InstagramWebLoginCompatibility() (stage string, submitted bool) {
+	return "unsupported_password_version", false
+}
+
 var ErrInstagramWebRegistrationOffered = errors.New("instagram offered to register a new account instead of signing in")
 var ErrInstagramWebAccountPendingDeletion = errors.New("instagram account is pending deletion")
 var ErrInstagramWebTwoFactorCodeRejected = errors.New("instagram web two-factor code was rejected")
@@ -583,7 +597,14 @@ func (c *Client) CreateInstagramWebSession(
 		return nil, errors.New("instagram web login page did not include password encryption keys")
 	}
 	if encryption.Version != "10" {
-		return nil, errors.New("instagram web login page uses an unsupported password encryption version")
+		key, keyErr := hex.DecodeString(encryption.PublicKey)
+		if keyErr != nil || len(key) != 32 || keyID > 255 || c.cookies.Get(cookies.IGCookieCSRFToken) == "" {
+			return nil, errors.New("instagram web login page has incomplete sign-in metadata")
+		}
+		if version, parseErr := strconv.Atoi(encryption.Version); parseErr != nil || version <= 0 || strconv.Itoa(version) != encryption.Version {
+			return nil, errors.New("instagram web login page did not include a valid password encryption version")
+		}
+		return nil, InstagramWebVersionError{}
 	}
 	// Polaris AJAX uses #PWD_INSTAGRAM_BROWSER; #PWD_BROWSER belongs to CDS/GraphQL.
 	encryptedPassword, err := crypto.EncryptPassword(

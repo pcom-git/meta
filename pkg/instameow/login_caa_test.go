@@ -275,6 +275,32 @@ func TestApplyInstagramCAALoginConvertsAuthorizationToCookies(t *testing.T) {
 	}
 }
 
+func TestExactAccountRetainsOnlyAuthenticatedSession(t *testing.T) {
+	for _, tc := range []struct {
+		identifier, expected string
+		ok                   bool
+	}{
+		{"@EXAMPLE", "", true}, {"example", "222", false}, {"name@example.test", "", false}, {"name@example.test", "111", true},
+	} {
+		jar := &cookies.Cookies{Platform: types.Instagram}
+		jar.UpdateValues(nil)
+		c := NewClient(ClientParams{Cookies: jar, Log: zerolog.Nop()})
+		authorization := "Bearer IGT:2:" + base64.StdEncoding.EncodeToString([]byte(`{"sessionid":"111:fixture","ds_user_id":"111"}`))
+		headers, _ := json.Marshal(map[string]string{"IG-Set-Authorization": authorization})
+		login, _ := json.Marshal(instagramCAALoginResponse{Headers: string(headers), LoginResponse: `{"logged_in_user":{"pk":111,"username":"example"}}`})
+		browser := &bloks.Browser{State: bloks.StateSuccess, LoginData: string(login), SubmittedPassword: "fixture"}
+		c.mobileLogin = &mobileLoginState{DeviceID: "device", PhoneID: "phone", CSRFToken: "fixture"}
+		c.caaLogin = &instagramCAALoginState{Mobile: c.mobileLogin, Browser: browser}
+		step, err := c.DoInstagramCAALoginStepsExactAccount(t.Context(), nil, tc.identifier, tc.expected)
+		if step != nil || (err == nil) != tc.ok || !tc.ok && err != ErrInstagramCAAUnsafeAccountStep {
+			t.Fatalf("unexpected exact account result: %v", err)
+		}
+		if browser.SubmittedPassword != "" || c.caaLogin != nil || c.mobileLogin != nil || tc.ok && !c.HasNativeSession() {
+			t.Fatal("sensitive login state retained or native session lost")
+		}
+	}
+}
+
 func TestParseInstagramCAAResponseHeadersRejectsStructuredValues(t *testing.T) {
 	_, err := parseInstagramCAAResponseHeaders(`{"X-Invalid":{"nested":"value"}}`)
 	if err == nil {

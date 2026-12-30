@@ -34,6 +34,7 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/bloks"
 	"go.mau.fi/mautrix-meta/pkg/messagix/crypto"
+	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/mautrix-meta/pkg/messagix/useragent"
 )
@@ -309,6 +310,9 @@ func instagramCAAValue(bundle *bloks.BloksBundle, replacement string) string {
 
 func (c *Client) prepareInstagramCAAPreflight(ctx context.Context, state *instagramCAALoginState, username string) error {
 	if err := c.registerInstagramUSDID(ctx, state.Mobile); err != nil {
+		if errors.Is(err, httpclient.ErrRateLimited) {
+			return err
+		}
 		c.log.Warn().Err(err).Msg("Failed to register Instagram USDID")
 	}
 	process, err := c.makeInstagramBloksRequest(ctx, &bloks.BloksActionDocInstagram,
@@ -454,6 +458,11 @@ func (c *Client) doInstagramCAALoginSteps(ctx context.Context, userInput map[str
 	if err != nil {
 		return nil, err
 	}
+	if exactAccount {
+		// Verification may span many HTTP requests. Never retain a submitted
+		// password between calls or after returning a challenge.
+		defer func() { state.Browser.SubmittedPassword = "" }()
+	}
 	credentialsStep := func() (*bridgev2.LoginStep, error) {
 		state.Browser.State = bloks.StateEmailPasswordPage
 		step, stepErr := state.Browser.DoLoginStep(ctx, nil)
@@ -528,6 +537,8 @@ func (c *Client) doInstagramCAALoginSteps(ctx context.Context, userInput map[str
 		state.Complete = true
 	}
 	if exactAccount {
+		c.SetInstagramNativeSession(c.GetInstagramNativeSession())
+		c.caaLogin, c.mobileLogin = nil, nil
 		return nil, nil
 	}
 	if !state.AccountManagerChecked {
