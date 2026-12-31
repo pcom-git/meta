@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"unicode"
 
 	"maunium.net/go/mautrix/bridgev2"
 
@@ -53,6 +54,7 @@ type instagramAccountManagerToken struct {
 }
 
 type instagramAccountManagerResponse struct {
+	Status string `json:"status"`
 	Result []struct {
 		Token struct {
 			AccountType string `json:"account_type"`
@@ -147,13 +149,21 @@ func parseInstagramAccountManagerAccounts(
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, err
 	}
+	if response.Result == nil || response.Status != "" && response.Status != "ok" {
+		return nil, ErrInstagramCAAUnsafeAccountStep
+	}
 	accountsByID := make(map[string]instagramAccountManagerAccount)
+	foundInstagram := false
 	for _, result := range response.Result {
 		if result.Token.AccountType != "Instagram" {
 			continue
 		}
+		if result.ConnectedAccounts == nil {
+			return nil, ErrInstagramCAAUnsafeAccountStep
+		}
+		foundInstagram = true
 		for _, connectedAccount := range result.ConnectedAccounts {
-			if !connectedAccount.SSOEnabled || connectedAccount.User.Username == "" {
+			if !connectedAccount.SSOEnabled {
 				continue
 			}
 			userID := rawJSONScalar(connectedAccount.User.PKID)
@@ -166,14 +176,21 @@ func parseInstagramAccountManagerAccounts(
 			if userID == "" {
 				userID = connectedAccount.UserID
 			}
-			if userID == "" {
-				continue
+			if !validDirectID(userID) || connectedAccount.User.Username == "" ||
+				userID == currentUserID && !strings.EqualFold(currentUsername, connectedAccount.User.Username) {
+				return nil, ErrInstagramCAAUnsafeAccountStep
+			}
+			if previous, exists := accountsByID[userID]; exists && !strings.EqualFold(previous.Username, connectedAccount.User.Username) {
+				return nil, ErrInstagramCAAUnsafeAccountStep
 			}
 			accountsByID[userID] = instagramAccountManagerAccount{
 				UserID:   userID,
 				Username: connectedAccount.User.Username,
 			}
 		}
+	}
+	if len(response.Result) > 0 && !foundInstagram {
+		return nil, ErrInstagramCAAUnsafeAccountStep
 	}
 	if currentUserID != "" && currentUsername != "" {
 		accountsByID[currentUserID] = instagramAccountManagerAccount{
@@ -266,6 +283,9 @@ func (c *Client) getInstagramAccountManagerAccounts(
 		c.cookies.UpdateFromResponse(response)
 	}
 	if requestErr != nil {
+		if response != nil && response.StatusCode >= 500 && response.StatusCode < 600 {
+			return nil, httpclient.ErrPageInternalServerError
+		}
 		return nil, instagramAccountManagerRequestError(
 			"failed to load Instagram Account Manager profiles",
 			response,
@@ -282,6 +302,80 @@ func (c *Client) getInstagramAccountManagerAccounts(
 		return nil, fmt.Errorf("failed to parse Instagram Account Manager profiles: %w", err)
 	}
 	return accounts, nil
+}
+
+// InstagramNativeProfileStep is only for a freshly authenticated native
+// candidate. Exact-account CAA remains responsible for refusing unsafe login
+// screens. The caller must have verified the primary identity before discovery.
+// Keep the selected id tied to this response, never to a supplied profile id.
+func (c *Client) InstagramNativeProfileStep(ctx context.Context, expected string) (*bridgev2.LoginStep, func(context.Context, string) (string, error), error) {
+	primary := c.GetInstagramNativeSession()
+	if primary == nil || primary.Authorization == "" || !validDirectID(primary.UserID) || primary.Username == "" ||
+		c.cookies.Get(cookies.IGCookieDSUserID) != primary.UserID || c.caaLogin != nil || c.mobileLogin != nil {
+		return nil, nil, ErrInstagramCAAUnsafeAccountStep
+	}
+	if expected == primary.UserID {
+		return nil, nil, nil
+	}
+	accounts, err := c.getInstagramAccountManagerAccounts(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	options := accounts[:0]
+	for _, a := range accounts {
+		if expected != "" && a.UserID != expected {
+			continue
+		}
+		if !validDirectID(a.UserID) || a.Username == "" || len(a.Username) > 320 ||
+			strings.TrimSpace(a.Username) != a.Username || strings.IndexFunc(a.Username, unicode.IsControl) >= 0 || len(options) >= 100 {
+			return nil, nil, ErrInstagramCAAUnsafeAccountStep
+		}
+		for _, other := range options {
+			if strings.EqualFold(other.Username, a.Username) {
+				return nil, nil, ErrInstagramCAAUnsafeAccountStep
+			}
+		}
+		options = append(options, a)
+	}
+	if len(options) == 0 || c.cookies.Get(cookies.IGCookieDSUserID) != primary.UserID {
+		return nil, nil, ErrInstagramCAAUnsafeAccountStep
+	}
+	if len(options) == 1 && options[0].UserID == primary.UserID {
+		return nil, nil, nil
+	}
+	selectProfile := func(ctx context.Context, name string) (string, error) {
+		if current := c.GetInstagramNativeSession(); current == nil || current.UserID != primary.UserID ||
+			current.Authorization != primary.Authorization || c.cookies.Get(cookies.IGCookieDSUserID) != primary.UserID {
+			return "", ErrInstagramCAAUnsafeAccountStep
+		}
+		for _, a := range options {
+			if name != a.Username {
+				continue
+			}
+			if a.UserID != primary.UserID {
+				// This client uses Direct and DGW, not a Web session.
+				device := primary.Device
+				state := &mobileLoginState{
+					PhoneID: device.PhoneID, DeviceID: device.DeviceID, AndroidDeviceID: device.AndroidDeviceID,
+					AdvertisingID: device.AdvertisingID, MachineID: device.MachineID, CSRFToken: c.cookies.Get(cookies.IGCookieCSRFToken),
+					USDID: device.USDID, USDIDKeyID: device.USDIDKeyID, USDIDPrivateKey: device.USDIDPrivateKey,
+				}
+				prior := c.cookies.Get(cookies.IGCookieSessionID)
+				if err := c.switchInstagramAccountManagerMobileAccount(ctx, state, a); err != nil {
+					return "", err
+				}
+				next := c.GetInstagramNativeSession()
+				if next == nil || next.Authorization == "" || next.Authorization == primary.Authorization ||
+					c.cookies.Get(cookies.IGCookieSessionID) == prior || c.cookies.Get(cookies.IGCookieDSUserID) != a.UserID ||
+					next.UserID != a.UserID || !strings.EqualFold(next.Username, a.Username) {
+					return "", ErrInstagramCAAUnsafeAccountStep
+				}
+			}
+			return a.UserID, nil
+		}
+		return "", ErrInstagramCAAUnsafeAccountStep
+	}
+	return instagramAccountManagerSelectionStep(options), selectProfile, nil
 }
 
 func (c *Client) switchInstagramAccountManagerProfile(

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -17,9 +18,122 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/bloks"
 	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
+	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/mautrix-meta/pkg/messagix/useragent"
 )
+
+func TestNativeProfileStepAfterExactCAA(t *testing.T) {
+	for _, tc := range []struct{ name, expected, choose, want string }{
+		{"first", "", "primary", "111"}, {"second", "", "linked", "222"},
+		{"restricted", "222", "linked", "222"}, {"bound", "111", "", "111"},
+		{"other", "333", "linked", ""}, {"unknown", "", "stranger", ""},
+		{"wrong_id", "", "linked", ""}, {"wrong_name", "", "linked", ""},
+		{"unavailable", "", "linked", ""}, {"rotated", "", "linked", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jar := &cookies.Cookies{Platform: types.Instagram}
+			jar.UpdateValues(nil)
+			c := NewClient(ClientParams{Cookies: jar, Log: zerolog.Nop()})
+			auth := func(id string) string {
+				return "Bearer IGT:2:" + base64.StdEncoding.EncodeToString([]byte(`{"sessionid":"`+id+`:fixture","ds_user_id":"`+id+`"}`))
+			}
+			headers, _ := json.Marshal(map[string]string{"IG-Set-Authorization": auth("111")})
+			login, _ := json.Marshal(instagramCAALoginResponse{Headers: string(headers), LoginResponse: `{"logged_in_user":{"pk":111,"username":"primary"}}`})
+			c.mobileLogin = &mobileLoginState{DeviceID: "device", PhoneID: "phone", CSRFToken: "test", AdvertisingID: "ad", AndroidDeviceID: "android-0123456789abcdef"}
+			c.caaLogin = &instagramCAALoginState{Mobile: c.mobileLogin, Browser: &bloks.Browser{State: bloks.StateSuccess, LoginData: string(login)}}
+			if _, err := c.DoInstagramCAALoginStepsExactAccount(t.Context(), nil, "primary", ""); err != nil {
+				t.Fatal(err)
+			}
+			var switches int
+			c.http.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != "i.instagram.com" || r.Header.Get("Authorization") != auth("111") {
+					t.Fatal("unexpected profile request")
+				}
+				switch r.URL.Path {
+				case "/api/v1/fxcal/get_sso_accounts/":
+					if tc.name == "unavailable" {
+						return mobileLoginTestResponse(r, 503, http.Header{}, "{}"), nil
+					}
+					return mobileLoginTestResponse(r, 200, http.Header{}, `{"result":[{"token":{"account_type":"Instagram"},"connected_accounts":[{"is_sso_enabled":true,"user":{"pk":222,"username":"linked"}},{"is_sso_enabled":false,"user":{"pk":333,"username":"unavailable"}}]}]}`), nil
+				case "/api/v1/fxcal/sso_login/":
+					switches++
+					if r.FormValue("pk") != "222" {
+						t.Fatal("wrong target")
+					}
+					id, name := "222", "linked"
+					if tc.name == "wrong_id" {
+						id = "444"
+					}
+					if tc.name == "wrong_name" {
+						name = "other"
+					}
+					return mobileLoginTestResponse(r, 200, http.Header{"Ig-Set-Authorization": {auth(id)}}, `{"status":"ok","logged_in_user":{"pk":"`+id+`","username":"`+name+`"}}`), nil
+				default:
+					t.Fatal("unexpected request")
+					return nil, nil
+				}
+			})
+			step, selectProfile, err := c.InstagramNativeProfileStep(t.Context(), tc.expected)
+			if tc.name == "bound" {
+				if err != nil || step != nil || selectProfile != nil {
+					t.Fatal("already-bound primary offered choice")
+				}
+				return
+			}
+			if tc.name == "other" || tc.name == "unavailable" {
+				if err == nil || step != nil || switches != 0 {
+					t.Fatal("accepted unrelated binding")
+				}
+				return
+			}
+			if err != nil || step == nil || step.StepID != "fi.mau.meta.instagram.account_manager" || selectProfile == nil {
+				t.Fatalf("profile: %v", err)
+			}
+			if tc.expected != "" && len(step.UserInputParams.Fields[0].Options) != 1 {
+				t.Fatal("bound choice exposed another profile")
+			}
+			if tc.name == "rotated" {
+				c.ClearInstagramCAALoginState()
+			}
+			id, err := selectProfile(t.Context(), tc.choose)
+			if id != tc.want || (err == nil) != (tc.want != "") || switches > 1 || tc.name == "unknown" && switches != 0 {
+				t.Fatalf("id=%q err=%v switches=%d", id, err, switches)
+			}
+			if id != "" && (c.GetInstagramNativeSession().UserID != id || jar.Get(cookies.IGCookieDSUserID) != id) {
+				t.Fatal("identity not switched")
+			}
+		})
+	}
+}
+
+func TestNativeProfileDiscoveryRejectsIncompleteResults(t *testing.T) {
+	for _, body := range []string{`{}`, `{"result":null}`, `{"status":"fail","result":[]}`, `{"result":[{"token":{"account_type":"Instagram"}}]}`, `{"result":[{}]}`} {
+		if _, err := parseInstagramAccountManagerAccounts([]byte(body), "111", "primary"); err == nil {
+			t.Fatal("incomplete discovery silently selected the primary")
+		}
+	}
+	if accounts, err := parseInstagramAccountManagerAccounts([]byte(`{"result":[]}`), "111", "primary"); err != nil || len(accounts) != 1 {
+		t.Fatal("explicitly empty discovery lost the primary")
+	}
+}
+
+func TestNativeApprovalHTTP5xx(t *testing.T) {
+	for _, status := range []int{400, 502, 503} {
+		jar := &cookies.Cookies{Platform: types.Instagram}
+		jar.UpdateValues(nil)
+		c := NewClient(ClientParams{Cookies: jar, Log: zerolog.Nop()})
+		c.http.SetSingleDispatch(true)
+		c.caaLogin = &instagramCAALoginState{Browser: &bloks.Browser{State: bloks.StateAFADPageWaiting}}
+		c.http.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return mobileLoginTestResponse(r, status, http.Header{}, `{"status":"fail"}`), nil
+		})
+		_, err := c.makeMobileLoginRequest(t.Context(), &mobileLoginState{}, instagramMobileAPIBase+"fixture", http.Header{}, nil)
+		if err == nil || errors.Is(err, httpclient.ErrPageInternalServerError) != (status >= 500) {
+			t.Fatalf("status=%d err=%v", status, err)
+		}
+	}
+}
 
 func TestInstagramCAALoginUsesClientLoggerWithoutContextLogger(t *testing.T) {
 	var output bytes.Buffer

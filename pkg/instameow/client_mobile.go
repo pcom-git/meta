@@ -29,6 +29,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
+	"github.com/tidwall/gjson"
 	"go.mau.fi/util/jsontime"
 
 	"go.mau.fi/mautrix-meta/pkg/instameow/directtypes"
@@ -456,7 +457,11 @@ func (c *Client) FetchThreadPage(ctx context.Context, igThreadID, beforeItemID s
 		return nil, "", DirectoryPageError{}
 	}
 	page := resp.Data.Thread.PaginatedMessageList
-	if page.PageInfo.HasPreviousPage && page.PageInfo.StartCursor == "" {
+	// An omitted flag decodes as false. Only an explicit boolean can
+	// establish whether we have actually reached the end of history.
+	older := gjson.GetBytes(body, "data.ig_direct_get_thread_and_messages.paginated_message_list.page_info.has_previous_page")
+	if older.Type != gjson.True && older.Type != gjson.False ||
+		page.PageInfo.HasPreviousPage && page.PageInfo.StartCursor == "" {
 		return nil, "", DirectoryPageError{}
 	}
 	items, olderCursor, err = page.Parse()

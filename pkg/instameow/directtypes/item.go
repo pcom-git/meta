@@ -344,6 +344,12 @@ func ItemsToSlide(
 ) (*slidetypes.SlideMessages, error) {
 	out := &slidetypes.SlideMessages{}
 	for _, item := range items {
+		// Malformed inbox previews are optional. Let Thread.ToSlide omit the
+		// preview instead of panicking or turning it into an empty history.
+		if item == nil || slices.Contains(item.MentionedEntities, nil) ||
+			item.Reactions != nil && slices.Contains(item.Reactions.Emojis, nil) {
+			return nil, errors.New("invalid native inbox preview")
+		}
 		if item.Ignored() {
 			continue
 		} else if _, ok := userFBIDs[item.UserID]; !ok && !item.IsSentByViewer {
@@ -419,7 +425,7 @@ func (item *Item) slideContent(msg *slidetypes.Message, userFBIDs map[int64]int6
 		return &slidetypes.MessageContentText{TextBody: item.Text}
 	case "media", "media_share", "clip", "felix_share":
 		media := item.sharedMedia()
-		if media != nil && len(media.FileVersions) > 0 {
+		if media != nil && len(media.FileVersions) > 0 && media.FileVersions[0] != nil {
 			return media.FileVersions[0].file(mediaFBID(media.ID))
 		}
 		att := media.attachment()

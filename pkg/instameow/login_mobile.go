@@ -377,6 +377,10 @@ func isInstagramMobileRateLimit(response *http.Response, body []byte) bool {
 
 func (c *Client) makeMobileLoginRequest(ctx context.Context, state *mobileLoginState, requestURL string, headers http.Header, body []byte) ([]byte, error) {
 	response, responseBody, err := c.http.MakeRequest(ctx, requestURL, http.MethodPost, headers, body, types.FORM)
+	if err != nil && response != nil && response.StatusCode >= 500 && response.StatusCode < 600 &&
+		c.caaLogin != nil && c.caaLogin.Browser != nil && c.caaLogin.Browser.State == bloks.StateAFADPageWaiting {
+		err = errors.Join(httpclient.ErrPageInternalServerError, err)
+	}
 	if err != nil && isInstagramMobileRateLimit(response, responseBody) {
 		err = fmt.Errorf("%w: %w", httpclient.ErrRateLimited, err)
 	}
